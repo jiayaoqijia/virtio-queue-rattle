@@ -1,0 +1,247 @@
+-- Copyright 2026 The virtio-queue-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+pub mod Lemmas
+
+-- The split virtqueue of virtio 1.2, section 2.7, as the device sees it. Guest memory is a list of bytes from address 0.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, cond, eqb, false, leb, length, ltb, not, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ⊤
+from native.List use get_or, set
+from Rattle.virtio_queue.types use
+    Error, GuestMemory, InvalidAvailRingAlign, InvalidDescTableAlign, InvalidDescriptorIndex, InvalidMaxSize,
+    InvalidSize, InvalidUsedRingAlign
+
+-- ---- Guest memory
+
+-- Whether the `n` bytes at `a` are in memory.
+abbrev pub fits : List ℕ → ℕ → ℕ → Bool
+fits m a n = leb (a + n) (length m)
+
+-- Little-endian numbers, as every field of a virtqueue is.
+abbrev pub read16 : List ℕ → ℕ → ℕ
+read16 m a = get_or m a 0 + 256 * get_or m (a + 1) 0
+
+abbrev pub read32 : List ℕ → ℕ → ℕ
+read32 m a = read16 m a + 65536 * read16 m (a + 2)
+
+abbrev pub read64 : List ℕ → ℕ → ℕ
+read64 m a = read32 m a + 4294967296 * read32 m (a + 4)
+
+abbrev pub load16 : List ℕ → ℕ → Option ℕ
+load16 m a = cond (fits m a 2) (Some (read16 m a)) None
+
+abbrev pub store16 : List ℕ → ℕ → ℕ → List ℕ
+store16 m a v = set (set m a (v % 256)) (a + 1) (v / 256)
+
+abbrev pub store32 : List ℕ → ℕ → ℕ → List ℕ
+store32 m a v = store16 (store16 m a (v % 65536)) (a + 2) (v / 65536)
+
+-- Counters of the rings run modulo 2 ^ 16.
+abbrev pub wrap : ℕ → ℕ
+wrap n = n % 65536
+
+abbrev pub minus : ℕ → ℕ → ℕ
+minus a b = wrap (a + 65536 - b)
+
+-- A queue size is a power of two from 1 to 32768.
+abbrev pub power_of_two : ℕ → Bool
+power_of_two n = not (eqb n 0) && leb n 32768 && eqb (bit_and n (n - 1)) 0
+
+-- ---- Descriptors (2.7.5): 16 bytes each
+
+pub record Descriptor : Type 0 where
+  pub addr : ℕ
+  pub len : ℕ
+  pub flags : ℕ
+  pub next : ℕ
+
+abbrev pub descriptor : List ℕ → ℕ → Descriptor
+descriptor m a = record { addr = read64 m a; len = read32 m (a + 8); flags = read16 m (a + 12); next = read16 m (a + 14) }
+
+-- VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE and VIRTQ_DESC_F_INDIRECT are bits 0, 1 and 2 of the flags.
+abbrev pub has_next : Descriptor → Bool
+has_next d = eqb (d.flags % 2) 1
+
+abbrev pub write_only : Descriptor → Bool
+write_only d = eqb (d.flags / 2 % 2) 1
+
+abbrev pub indirect : Descriptor → Bool
+indirect d = eqb (d.flags / 4 % 2) 1
+
+-- ---- Walking a chain (2.7.5.3)
+
+-- `ttl` is how many more descriptors the current table may give, so that a loop in the guest's chain ends.
+pub record Chain : Type 0 where
+  pub table : ℕ
+  pub size : ℕ
+  pub head : ℕ
+  pub index : ℕ
+  pub ttl : ℕ
+  pub yielded : ℕ
+  pub in_indirect : Bool
+
+abbrev pub chain : ℕ → ℕ → ℕ → Chain
+chain table size head = record { table = table; size = size; head = head; index = head; ttl = size; yielded = 0; in_indirect = false }
+
+abbrev pub stops : Chain → Bool
+stops c = eqb c.ttl 0 || leb c.size c.index
+
+-- The descriptor that the chain points at, if all its bytes are in memory.
+abbrev pub current : List ℕ → Chain → Option Descriptor
+current m c = cond (fits m (c.table + 16 * c.index) 16) (Some (descriptor m (c.table + 16 * c.index))) None
+
+-- Taking a descriptor that isn't indirect. The lengths of a chain may not sum to 2 ^ 32 or more.
+abbrev pub take : Chain → Descriptor → Chain × Option Descriptor
+take c d =
+  cond (leb 4294967296 (c.yielded + d.len)) (c, None)
+    (record { table = c.table; size = c.size; head = c.head;
+              index = cond (has_next d) d.next c.index;
+              ttl = cond (has_next d) (c.ttl - 1) 0;
+              yielded = c.yielded + d.len; in_indirect = c.in_indirect }, Some d)
+
+-- An indirect descriptor names a table of `len / 16` descriptors, at most 65535, from which the chain goes on.
+abbrev pub can_switch : Chain → Descriptor → Bool
+can_switch c d = not c.in_indirect && eqb (d.len % 16) 0 && leb (d.len / 16) 65535
+
+abbrev pub switched : Chain → Descriptor → Chain
+switched c d = record { table = d.addr; size = d.len / 16; head = c.head; index = 0; ttl = d.len / 16;
+                        yielded = c.yielded; in_indirect = true }
+
+-- A step inside an indirect table, where a second indirect descriptor ends the chain.
+abbrev pub inner : List ℕ → Chain → Chain × Option Descriptor
+inner m c =
+  cond (stops c) (c, None)
+    (elim (current m c) [ None ↦ (c, None) | Some d ↦ cond (indirect d) (c, None) (take c d) ])
+
+abbrev pub next : List ℕ → Chain → Chain × Option Descriptor
+next m c =
+  cond (stops c) (c, None)
+    (elim (current m c) [
+      None ↦ (c, None)
+    | Some d ↦ cond (indirect d) (cond (can_switch c d) (inner m (switched c d)) (c, None)) (take c d) ])
+
+-- ---- The queue (2.7, 4.1.4.3)
+
+pub record Queue : Type 0 where
+  pub max_size : ℕ
+  pub size : ℕ
+  pub ready : Bool
+  pub desc_table : ℕ
+  pub avail_ring : ℕ
+  pub used_ring : ℕ
+  pub next_avail : ℕ
+  pub next_used : ℕ
+  pub event_idx : Bool
+  pub num_added : ℕ
+
+abbrev pub fresh : ℕ → Queue
+fresh n = record { max_size = n; size = n; ready = false; desc_table = 0; avail_ring = 0; used_ring = 0;
+                   next_avail = 0; next_used = 0; event_idx = false; num_added = 0 }
+
+abbrev pub new : ℕ → Result Queue Error
+new n = cond (power_of_two n) (Ok (fresh n)) (Err InvalidMaxSize)
+
+abbrev pub with_size : Queue → ℕ → Queue
+with_size q n = record { max_size = q.max_size; size = n; ready = q.ready; desc_table = q.desc_table;
+                         avail_ring = q.avail_ring; used_ring = q.used_ring; next_avail = q.next_avail;
+                         next_used = q.next_used; event_idx = q.event_idx; num_added = q.num_added }
+
+abbrev pub set_size : Queue → ℕ → Queue × Result ⊤ Error
+set_size q n = cond (power_of_two n && leb n q.max_size) (with_size q n, Ok tt) (q, Err InvalidSize)
+
+-- The table must be aligned to 16 bytes, the available ring to 2 and the used ring to 4 (2.7).
+abbrev pub with_rings : Queue → ℕ → ℕ → ℕ → Queue
+with_rings q d a u = record { max_size = q.max_size; size = q.size; ready = q.ready; desc_table = d;
+                              avail_ring = a; used_ring = u; next_avail = q.next_avail;
+                              next_used = q.next_used; event_idx = q.event_idx; num_added = q.num_added }
+
+abbrev pub set_desc_table : Queue → ℕ → Queue × Result ⊤ Error
+set_desc_table q a = cond (eqb (a % 16) 0) (with_rings q a q.avail_ring q.used_ring, Ok tt) (q, Err InvalidDescTableAlign)
+
+abbrev pub set_avail_ring : Queue → ℕ → Queue × Result ⊤ Error
+set_avail_ring q a = cond (eqb (a % 2) 0) (with_rings q q.desc_table a q.used_ring, Ok tt) (q, Err InvalidAvailRingAlign)
+
+abbrev pub set_used_ring : Queue → ℕ → Queue × Result ⊤ Error
+set_used_ring q a = cond (eqb (a % 4) 0) (with_rings q q.desc_table q.avail_ring a, Ok tt) (q, Err InvalidUsedRingAlign)
+
+-- The three areas of a ready queue lie in memory (2.7, table "Virtqueue Part Alignment and Size").
+abbrev pub is_valid : List ℕ → Queue → Bool
+is_valid m q = q.ready && fits m q.desc_table (16 * q.size) && fits m q.avail_ring (6 + 2 * q.size)
+                 && fits m q.used_ring (6 + 8 * q.size)
+
+-- The driver's index of the available ring, and the device's own of the used ring.
+abbrev pub avail_idx : List ℕ → Queue → Option ℕ
+avail_idx m q = load16 m (q.avail_ring + 2)
+
+abbrev pub used_idx : List ℕ → Queue → Option ℕ
+used_idx m q = load16 m (q.used_ring + 2)
+
+abbrev pub with_flags : Queue → Bool → Bool → Queue
+with_flags q r e = record { max_size = q.max_size; size = q.size; ready = r; desc_table = q.desc_table;
+                            avail_ring = q.avail_ring; used_ring = q.used_ring; next_avail = q.next_avail;
+                            next_used = q.next_used; event_idx = e; num_added = q.num_added }
+
+abbrev pub with_avail : Queue → ℕ → Queue
+with_avail q n = record { max_size = q.max_size; size = q.size; ready = q.ready; desc_table = q.desc_table;
+                          avail_ring = q.avail_ring; used_ring = q.used_ring; next_avail = n;
+                          next_used = q.next_used; event_idx = q.event_idx; num_added = q.num_added }
+
+-- The next head that the driver made available, as a chain. The driver may be at most `size` heads ahead.
+abbrev pub pop : List ℕ → Queue → Queue × Option Chain
+pop m q =
+  cond (not q.ready || eqb q.avail_ring 0) (q, None)
+    (elim (avail_idx m q) [
+      None ↦ (q, None)
+    | Some idx ↦
+        cond (ltb q.size (minus idx q.next_avail) || eqb idx q.next_avail || eqb q.size 0) (q, None)
+          (elim (load16 m (q.avail_ring + 4 + 2 * (q.next_avail % q.size))) [
+            None ↦ (q, None)
+          | Some head ↦ (with_avail q (wrap (q.next_avail + 1)), Some (chain q.desc_table q.size head)) ]) ])
+
+-- Returning a head with the number of bytes written (2.7.8): the element, then the index.
+abbrev pub with_used : Queue → ℕ → ℕ → Queue
+with_used q n k = record { max_size = q.max_size; size = q.size; ready = q.ready; desc_table = q.desc_table;
+                           avail_ring = q.avail_ring; used_ring = q.used_ring; next_avail = q.next_avail;
+                           next_used = n; event_idx = q.event_idx; num_added = k }
+
+abbrev pub add_used : List ℕ → Queue → ℕ → ℕ → List ℕ × Queue × Result ⊤ Error
+add_used m q head len =
+  cond (leb q.size head) (m, q, Err InvalidDescriptorIndex)
+    (cond (not (fits m (q.used_ring + 4 + 8 * (q.next_used % q.size)) 8)) (m, q, Err GuestMemory)
+      (cond (fits m (q.used_ring + 2) 2)
+         (store16 (store32 (store32 m (q.used_ring + 4 + 8 * (q.next_used % q.size)) head)
+                     (q.used_ring + 8 + 8 * (q.next_used % q.size)) len)
+                  (q.used_ring + 2) (wrap (q.next_used + 1)),
+          with_used q (wrap (q.next_used + 1)) (wrap (q.num_added + 1)), Ok tt)
+         (store32 (store32 m (q.used_ring + 4 + 8 * (q.next_used % q.size)) head)
+                     (q.used_ring + 8 + 8 * (q.next_used % q.size)) len,
+          with_used q (wrap (q.next_used + 1)) (wrap (q.num_added + 1)), Err GuestMemory)))
+
+-- Notifications (2.7.7, 2.7.10). Without VIRTIO_F_EVENT_IDX the device sets or clears VIRTQ_USED_F_NO_NOTIFY.
+-- With it, the device writes avail_event after the used ring, and reads used_event after the available ring.
+-- Where the device writes its flag or its event index, and what.
+abbrev pub notify_at : Queue → ℕ
+notify_at q = cond q.event_idx (q.used_ring + 4 + 8 * q.size) q.used_ring
+
+abbrev pub enable : List ℕ → Queue → List ℕ × Result Bool Error
+enable m q =
+  cond (fits m (notify_at q) 2)
+    (elim (load16 (store16 m (notify_at q) (cond q.event_idx q.next_avail 0)) (q.avail_ring + 2)) [
+      None ↦ (store16 m (notify_at q) (cond q.event_idx q.next_avail 0), Err GuestMemory)
+    | Some i ↦ (store16 m (notify_at q) (cond q.event_idx q.next_avail 0), Ok (not (eqb i q.next_avail))) ])
+    (m, Err GuestMemory)
+
+abbrev pub disable : List ℕ → Queue → List ℕ × Result ⊤ Error
+disable m q = cond q.event_idx (m, Ok tt) (cond (fits m q.used_ring 2) (store16 m q.used_ring 1, Ok tt) (m, Err GuestMemory))
+
+-- vring_need_event: notify if used_event lies among the heads added since the last call.
+abbrev pub needs : List ℕ → Queue → Queue × Result Bool Error
+needs m q =
+  cond (not q.event_idx) (q, Ok true)
+    (elim (load16 m (q.avail_ring + 4 + 2 * q.size)) [
+      None ↦ (q, Err GuestMemory)
+    | Some e ↦ (with_used q q.next_used 0,
+                Ok (ltb (minus (minus q.next_used e) 1) (minus q.next_used (minus q.next_used q.num_added)))) ])

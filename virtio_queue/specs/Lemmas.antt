@@ -1,0 +1,20 @@
+-- Copyright 2026 The virtio-queue-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Laws for callers.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, leb, not, true, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌*◌, ◌<◌, ◌≡◌, ◌≤◌,
+    ◌&&◌, ◌||◌, refl
+from Rattle.virtio_queue.specs use Chain, Descriptor, next, inner, take, stops, current, can_switch, switched, indirect, has_next
+
+-- What a chain has left: every descriptor that `next` gives costs at least one, so a walk ends after at most
+-- 65536 + 65535 of them, whatever the guest wrote.
+abbrev pub budget : Chain → ℕ
+budget c = cond c.in_indirect 0 65536 + c.ttl
+
+pub take-costs : (c : Chain) (d e : Descriptor) → 0 < c.ttl → (take c d).1 ≡ Some e → budget (take c d).0 < budget c
+take-costs c d e alive got = grind (alive, got)
+
+pub next-costs : (m : List ℕ) (c : Chain) (e : Descriptor) → (next m c).1 ≡ Some e → budget (next m c).0 < budget c
+next-costs m c e got = grind (got, take-costs)

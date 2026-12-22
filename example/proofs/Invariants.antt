@@ -1,0 +1,13 @@
+-- Copyright 2026 The virtio-queue-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.example.crate.given use writable_bytes-given
+from Rattle.virtio_queue.specs.Lemmas use budget
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌-◌
+
+abbrev pub writable_bytes {𝓁} : writable_bytes-given {𝓁, _}
+writable_bytes = record {
+  walk = λ now. (now.total + now.args.chain.old.yielded ≤ now.chain.old.yielded) × (now.chain.old.yielded < 4294967296);
+  walk-measure = λ now. budget now.chain;
+}

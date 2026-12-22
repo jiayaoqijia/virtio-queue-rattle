@@ -1,0 +1,15 @@
+{
+  "name": "virtio-queue-rattle",
+  "owner": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "description": "Use virtio-queue-rattle, a proved split virtqueue for Rattle: the device side of virtio's descriptor chains, available and used rings, and notifications, with every step equal to a definition of virtio 1.2.",
+  "plugins": [
+    {
+      "name": "virtio-queue-rattle",
+      "source": "./",
+      "description": "Use virtio-queue-rattle, a proved split virtqueue for Rattle: the device side of virtio's descriptor chains, available and used rings, and notifications, with every step equal to a definition of virtio 1.2."
+    }
+  ]
+}

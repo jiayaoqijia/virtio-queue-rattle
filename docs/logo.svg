@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="virtio-queue-rattle: a ring of eight slots, with a chain of three descriptors, and a check mark, between brackets">
+  <rect width="128" height="128" rx="28" fill="#16213a"/>
+  <g fill="none" stroke="#4f6fa8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M26 34 H16 V94 H26"/>
+    <path d="M102 34 H112 V94 H102"/>
+  </g>
+  <g fill="#7fa7ff">
+    <rect x="31" y="40" width="14" height="10" rx="2"/>
+    <rect x="31" y="59" width="14" height="10" rx="2"/>
+    <rect x="31" y="78" width="14" height="10" rx="2"/>
+  </g>
+  <g fill="none" stroke="#7fa7ff" stroke-width="3" stroke-linecap="round">
+    <path d="M38 50 V59"/>
+    <path d="M38 69 V78"/>
+  </g>
+  <circle cx="74" cy="64" r="20" fill="none" stroke="#7fa7ff" stroke-width="6" stroke-dasharray="11 4.7"/>
+  <path d="M66 64 L73 71 L86 55" fill="none" stroke="#5fe3a1" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

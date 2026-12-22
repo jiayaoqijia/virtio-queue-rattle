@@ -1,0 +1,573 @@
+// Copyright 2026 The virtio-queue-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The device's side of a split virtqueue, as the Rust crate `virtio-queue` has it.
+//!
+//! Guest memory is a byte slice from guest address 0. `specs/Lib.antt` follows section 2.7 of virtio 1.2, and the
+//! contracts say that each function gives what it says, in the queue's state, in memory and in the result.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::marker::Model;
+
+/// The largest queue size of a split virtqueue.
+pub const MAX_QUEUE_SIZE: u16 = 32768;
+
+/// Why a call to the queue failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Error {
+    /// A guest address, or the bytes after it, is outside guest memory.
+    GuestMemory,
+    /// A head index outside the queue.
+    InvalidDescriptorIndex,
+    /// A maximum size that isn't a power of two from 1 to 32768.
+    InvalidMaxSize,
+    /// A size that isn't a power of two up to the maximum size.
+    InvalidSize,
+    /// A descriptor table that isn't aligned to 16 bytes.
+    InvalidDescTableAlign,
+    /// An available ring that isn't aligned to 2 bytes.
+    InvalidAvailRingAlign,
+    /// A used ring that isn't aligned to 4 bytes.
+    InvalidUsedRingAlign,
+}
+
+// ---- Guest memory
+
+/// Whether the `n` bytes at `base + off` are in memory, without overflow.
+fn fits(mem: &[u8], base: u64, off: u64, n: u64) -> bool
+    ensures { result ≡ specs.fits mem.now (base + off) n }
+{
+    let len = mem.len() as u64;
+    base <= len && off <= len - base && n <= len - base - off
+}
+
+fn read16(mem: &[u8], a: u64) -> u16
+    requires { a + 2 ≤ length mem.now }
+    ensures { result ≡ specs.read16 mem.now a }
+{
+    mem[a as usize] as u16 + 256 * mem[(a + 1) as usize] as u16
+}
+
+fn read32(mem: &[u8], a: u64) -> u32
+    requires { a + 4 ≤ length mem.now }
+    ensures { result ≡ specs.read32 mem.now a }
+{
+    read16(mem, a) as u32 + 65536 * read16(mem, a + 2) as u32
+}
+
+fn read64(mem: &[u8], a: u64) -> u64
+    requires { a + 8 ≤ length mem.now }
+    ensures { result ≡ specs.read64 mem.now a }
+{
+    read32(mem, a) as u64 + 4294967296 * read32(mem, a + 4) as u64
+}
+
+fn load16(mem: &[u8], base: u64, off: u64) -> Option<u16>
+    ensures { result ≡ specs.load16 mem.now (base + off) }
+{
+    if !fits(mem, base, off, 2) {
+        return None;
+    }
+    Some(read16(mem, base + off))
+}
+
+fn store16(mem: &mut [u8], a: u64, v: u16)
+    requires { a + 2 ≤ length mem.old }
+    ensures value { mem.new ≡ specs.store16 mem.old a v }
+    ensures size { length mem.new ≡ length mem.old }
+{
+    mem[a as usize] = (v % 256) as u8;
+    mem[(a + 1) as usize] = (v / 256) as u8;
+}
+
+fn store32(mem: &mut [u8], a: u64, v: u32)
+    requires { a + 4 ≤ length mem.old }
+    ensures value { mem.new ≡ specs.store32 mem.old a v }
+    ensures size { length mem.new ≡ length mem.old }
+{
+    store16(mem, a, (v % 65536) as u16);
+    store16(mem, a + 2, (v / 65536) as u16);
+}
+
+/// `a + b` modulo 2 ^ 16.
+fn wrap_add(a: u16, b: u16) -> u16
+    ensures { result ≡ specs.wrap (a + b) }
+{
+    ((a as u32 + b as u32) % 65536) as u16
+}
+
+/// `a - b` modulo 2 ^ 16.
+fn wrap_sub(a: u16, b: u16) -> u16
+    ensures { result ≡ specs.minus a b }
+{
+    ((a as u32 + 65536 - b as u32) % 65536) as u16
+}
+
+fn power_of_two(n: u16) -> bool
+    ensures { result ≡ specs.power_of_two n }
+{
+    n != 0 && n <= MAX_QUEUE_SIZE && (n & (n - 1)) == 0
+}
+
+// ---- Descriptors
+
+/// One entry of a descriptor table: a buffer of guest memory, and where the chain goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Descriptor {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+impl Model for Descriptor {
+    ghost Value = { specs.Descriptor };
+    ghost Descriptor = { λ addr len flags next. record { addr = addr; len = len; flags = flags; next = next } };
+}
+
+impl Descriptor {
+    pub fn new(addr: u64, len: u32, flags: u16, next: u16) -> Descriptor
+        ensures { result ≡ record { addr = addr; len = len; flags = flags; next = next } }
+    {
+        Descriptor { addr, len, flags, next }
+    }
+
+    /// The guest address of the buffer.
+    pub fn addr(&self) -> u64
+        ensures { result ≡ self.now.addr }
+    { self.addr }
+
+    pub fn len(&self) -> u32
+        ensures { result ≡ self.now.len }
+    { self.len }
+
+    pub fn flags(&self) -> u16
+        ensures { result ≡ self.now.flags }
+    { self.flags }
+
+    pub fn next(&self) -> u16
+        ensures { result ≡ self.now.next }
+    { self.next }
+
+    /// VIRTQ_DESC_F_NEXT.
+    pub fn has_next(&self) -> bool
+        ensures { result ≡ specs.has_next self.now }
+    { self.flags % 2 == 1 }
+
+    /// VIRTQ_DESC_F_WRITE: the device writes this buffer, and doesn't read it.
+    pub fn is_write_only(&self) -> bool
+        ensures { result ≡ specs.write_only self.now }
+    { self.flags / 2 % 2 == 1 }
+
+    /// VIRTQ_DESC_F_INDIRECT: the buffer is a table of descriptors.
+    pub fn refers_to_indirect_table(&self) -> bool
+        ensures { result ≡ specs.indirect self.now }
+    { self.flags / 4 % 2 == 1 }
+}
+
+/// The descriptor at `a`, all of whose 16 bytes are in memory.
+fn descriptor_at(mem: &[u8], a: u64) -> Descriptor
+    requires { a + 16 ≤ length mem.now }
+    ensures { result ≡ specs.descriptor mem.now a }
+{
+    Descriptor { addr: read64(mem, a), len: read32(mem, a + 8), flags: read16(mem, a + 12), next: read16(mem, a + 14) }
+}
+
+// ---- Chains
+
+/// The descriptors of one request, from its head. `next` gives them one at a time.
+#[derive(Clone, Debug, Drop)]
+pub struct DescriptorChain {
+    desc_table: u64,
+    queue_size: u16,
+    head_index: u16,
+    next_index: u16,
+    ttl: u16,
+    yielded_bytes: u32,
+    is_indirect: bool,
+}
+
+impl Model for DescriptorChain {
+    ghost Value = { specs.Chain };
+    ghost DescriptorChain = {
+        λ desc_table queue_size head_index next_index ttl yielded_bytes is_indirect.
+            record { table = desc_table; size = queue_size; head = head_index; index = next_index; ttl = ttl;
+                     yielded = yielded_bytes; in_indirect = is_indirect }
+    };
+}
+
+impl DescriptorChain {
+    /// The chain from `head_index` in a table of `queue_size` descriptors.
+    pub fn new(desc_table: u64, queue_size: u16, head_index: u16) -> DescriptorChain
+        ensures { result ≡ specs.chain desc_table queue_size head_index }
+    {
+        DescriptorChain {
+            desc_table,
+            queue_size,
+            head_index,
+            next_index: head_index,
+            ttl: queue_size,
+            yielded_bytes: 0,
+            is_indirect: false,
+        }
+    }
+
+    /// The index of the head, which `Queue::add_used` takes back.
+    pub fn head_index(&self) -> u16
+        ensures { result ≡ self.now.head }
+    { self.head_index }
+
+    /// The sum of the lengths of the descriptors given so far.
+    pub fn yielded_bytes(&self) -> u32
+        ensures { result ≡ self.now.yielded }
+    { self.yielded_bytes }
+
+    fn current(&self, mem: &[u8]) -> Option<Descriptor>
+        ensures { result ≡ specs.current mem.now self.now }
+    {
+        let off = 16 * self.next_index as u64;
+        if !fits(mem, self.desc_table, off, 16) {
+            return None;
+        }
+        Some(descriptor_at(mem, self.desc_table + off))
+    }
+
+    fn take(&mut self, d: Descriptor) -> Option<Descriptor>
+        requires { 0 < self.old.ttl }
+        ensures { (self.new, result) ≡ specs.take self.old d }
+    {
+        if self.yielded_bytes as u64 + d.len as u64 >= 4294967296 {
+            return None;
+        }
+        self.yielded_bytes = self.yielded_bytes + d.len;
+        if d.has_next() {
+            self.next_index = d.next;
+            self.ttl = self.ttl - 1;
+        } else {
+            self.ttl = 0;
+        }
+        Some(d)
+    }
+
+    fn inner(&mut self, mem: &[u8]) -> Option<Descriptor>
+        ensures { (self.new, result) ≡ specs.inner mem.now self.old }
+    {
+        if self.ttl == 0 || self.next_index >= self.queue_size {
+            return None;
+        }
+        let d = match self.current(mem) {
+            Some(d) => d,
+            None => return None,
+        };
+        if d.refers_to_indirect_table() {
+            return None;
+        }
+        self.take(d)
+    }
+
+    /// The next descriptor of the chain, following an indirect table once. `None` at the end, and also for a chain
+    /// that leaves memory, has more descriptors than its table, or whose lengths sum to 2 ^ 32 or more.
+    pub fn next(&mut self, mem: &[u8]) -> Option<Descriptor>
+        ensures { (self.new, result) ≡ specs.next mem.now self.old }
+    {
+        if self.ttl == 0 || self.next_index >= self.queue_size {
+            return None;
+        }
+        let d = match self.current(mem) {
+            Some(d) => d,
+            None => return None,
+        };
+        if d.refers_to_indirect_table() {
+            if self.is_indirect || d.len % 16 != 0 || d.len / 16 > 65535 {
+                return None;
+            }
+            self.desc_table = d.addr;
+            self.queue_size = (d.len / 16) as u16;
+            self.next_index = 0;
+            self.ttl = self.queue_size;
+            self.is_indirect = true;
+            return self.inner(mem);
+        }
+        self.take(d)
+    }
+}
+
+// ---- The queue
+
+/// A split virtqueue, as the device keeps it.
+#[derive(Clone, Debug, Drop)]
+pub struct Queue {
+    max_size: u16,
+    size: u16,
+    ready: bool,
+    desc_table: u64,
+    avail_ring: u64,
+    used_ring: u64,
+    next_avail: u16,
+    next_used: u16,
+    event_idx_enabled: bool,
+    num_added: u16,
+}
+
+impl Model for Queue {
+    ghost Value = { specs.Queue };
+    ghost Queue = {
+        λ max_size size ready desc_table avail_ring used_ring next_avail next_used event_idx_enabled num_added.
+            record { max_size = max_size; size = size; ready = ready; desc_table = desc_table;
+                     avail_ring = avail_ring; used_ring = used_ring; next_avail = next_avail;
+                     next_used = next_used; event_idx = event_idx_enabled; num_added = num_added }
+    };
+}
+
+impl Queue {
+    /// A queue that isn't ready, of size `max_size`, which must be a power of two from 1 to 32768.
+    pub fn new(max_size: u16) -> Result<Queue, Error>
+        ensures { result ≡ specs.new max_size }
+    {
+        if !power_of_two(max_size) {
+            return Err(Error::InvalidMaxSize);
+        }
+        Ok(Queue {
+            max_size,
+            size: max_size,
+            ready: false,
+            desc_table: 0,
+            avail_ring: 0,
+            used_ring: 0,
+            next_avail: 0,
+            next_used: 0,
+            event_idx_enabled: false,
+            num_added: 0,
+        })
+    }
+
+    pub fn max_size(&self) -> u16
+        ensures { result ≡ self.now.max_size }
+    { self.max_size }
+
+    pub fn size(&self) -> u16
+        ensures { result ≡ self.now.size }
+    { self.size }
+
+    pub fn ready(&self) -> bool
+        ensures { result ≡ self.now.ready }
+    { self.ready }
+
+    pub fn desc_table(&self) -> u64
+        ensures { result ≡ self.now.desc_table }
+    { self.desc_table }
+
+    pub fn avail_ring(&self) -> u64
+        ensures { result ≡ self.now.avail_ring }
+    { self.avail_ring }
+
+    pub fn used_ring(&self) -> u64
+        ensures { result ≡ self.now.used_ring }
+    { self.used_ring }
+
+    pub fn next_avail(&self) -> u16
+        ensures { result ≡ self.now.next_avail }
+    { self.next_avail }
+
+    pub fn next_used(&self) -> u16
+        ensures { result ≡ self.now.next_used }
+    { self.next_used }
+
+    pub fn event_idx_enabled(&self) -> bool
+        ensures { result ≡ self.now.event_idx }
+    { self.event_idx_enabled }
+
+    /// The size that the driver chose. It must be a power of two up to the maximum size.
+    pub fn try_set_size(&mut self, size: u16) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.set_size self.old size }
+    {
+        if !power_of_two(size) || size > self.max_size {
+            return Err(Error::InvalidSize);
+        }
+        self.size = size;
+        Ok(())
+    }
+
+    pub fn try_set_desc_table_address(&mut self, addr: u64) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.set_desc_table self.old addr }
+    {
+        if addr % 16 != 0 {
+            return Err(Error::InvalidDescTableAlign);
+        }
+        self.desc_table = addr;
+        Ok(())
+    }
+
+    pub fn try_set_avail_ring_address(&mut self, addr: u64) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.set_avail_ring self.old addr }
+    {
+        if addr % 2 != 0 {
+            return Err(Error::InvalidAvailRingAlign);
+        }
+        self.avail_ring = addr;
+        Ok(())
+    }
+
+    pub fn try_set_used_ring_address(&mut self, addr: u64) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.set_used_ring self.old addr }
+    {
+        if addr % 4 != 0 {
+            return Err(Error::InvalidUsedRingAlign);
+        }
+        self.used_ring = addr;
+        Ok(())
+    }
+
+    pub fn set_ready(&mut self, ready: bool)
+        ensures { self.new ≡ specs.with_flags self.old ready self.old.event_idx }
+    { self.ready = ready; }
+
+    /// Whether VIRTIO_F_EVENT_IDX was negotiated.
+    pub fn set_event_idx(&mut self, enabled: bool)
+        ensures { self.new ≡ specs.with_flags self.old self.old.ready enabled }
+    { self.event_idx_enabled = enabled; }
+
+    pub fn set_next_avail(&mut self, next_avail: u16)
+        ensures { self.new ≡ specs.with_avail self.old next_avail }
+    { self.next_avail = next_avail; }
+
+    pub fn set_next_used(&mut self, next_used: u16)
+        ensures { self.new ≡ specs.with_used self.old next_used self.old.num_added }
+    { self.next_used = next_used; }
+
+    /// Puts back the last head that `pop_descriptor_chain` took.
+    pub fn go_to_previous_position(&mut self)
+        ensures { self.new ≡ specs.with_avail self.old (specs.minus self.old.next_avail 1) }
+    { self.next_avail = wrap_sub(self.next_avail, 1); }
+
+    /// As after `new(max_size)`.
+    pub fn reset(&mut self)
+        ensures { self.new ≡ specs.fresh self.old.max_size }
+    {
+        self.ready = false;
+        self.size = self.max_size;
+        self.desc_table = 0;
+        self.avail_ring = 0;
+        self.used_ring = 0;
+        self.next_avail = 0;
+        self.next_used = 0;
+        self.num_added = 0;
+        self.event_idx_enabled = false;
+    }
+
+    /// Whether the queue is ready, and its table and both rings lie in memory.
+    pub fn is_valid(&self, mem: &[u8]) -> bool
+        ensures { result ≡ specs.is_valid mem.now self.now }
+    {
+        let n = self.size as u64;
+        self.ready
+            && fits(mem, self.desc_table, 0, 16 * n)
+            && fits(mem, self.avail_ring, 0, 6 + 2 * n)
+            && fits(mem, self.used_ring, 0, 6 + 8 * n)
+    }
+
+    /// The index of the available ring, which the driver writes.
+    pub fn avail_idx(&self, mem: &[u8]) -> Option<u16>
+        ensures { result ≡ specs.avail_idx mem.now self.now }
+    { load16(mem, self.avail_ring, 2) }
+
+    /// The index of the used ring, which this side writes.
+    pub fn used_idx(&self, mem: &[u8]) -> Option<u16>
+        ensures { result ≡ specs.used_idx mem.now self.now }
+    { load16(mem, self.used_ring, 2) }
+
+    /// The next chain that the driver made available, if any.
+    pub fn pop_descriptor_chain(&mut self, mem: &[u8]) -> Option<DescriptorChain>
+        ensures { (self.new, result) ≡ specs.pop mem.now self.old }
+    {
+        if !self.ready || self.avail_ring == 0 {
+            return None;
+        }
+        let idx = match load16(mem, self.avail_ring, 2) {
+            Some(i) => i,
+            None => return None,
+        };
+        if wrap_sub(idx, self.next_avail) > self.size || idx == self.next_avail || self.size == 0 {
+            return None;
+        }
+        let head = match load16(mem, self.avail_ring, 4 + 2 * (self.next_avail % self.size) as u64) {
+            Some(h) => h,
+            None => return None,
+        };
+        self.next_avail = wrap_add(self.next_avail, 1);
+        Some(DescriptorChain::new(self.desc_table, self.size, head))
+    }
+
+    /// Puts `head_index` in the used ring with `len`, the number of bytes written, and then the new index.
+    pub fn add_used(&mut self, mem: &mut [u8], head_index: u16, len: u32) -> Result<(), Error>
+        ensures { (mem.new, self.new, result) ≡ specs.add_used mem.old self.old head_index len }
+    {
+        if head_index >= self.size {
+            return Err(Error::InvalidDescriptorIndex);
+        }
+        let off = 4 + 8 * (self.next_used % self.size) as u64;
+        if !fits(mem, self.used_ring, off, 8) {
+            return Err(Error::GuestMemory);
+        }
+        let at = self.used_ring + off;
+        store32(mem, at, head_index as u32);
+        store32(mem, at + 4, len);
+        self.next_used = wrap_add(self.next_used, 1);
+        self.num_added = wrap_add(self.num_added, 1);
+        if !fits(mem, self.used_ring, 2, 2) {
+            return Err(Error::GuestMemory);
+        }
+        store16(mem, self.used_ring + 2, self.next_used);
+        Ok(())
+    }
+
+    /// Asks the driver for notifications, and says whether more heads were made available meanwhile.
+    pub fn enable_notification(&mut self, mem: &mut [u8]) -> Result<bool, Error>
+        ensures { (mem.new, result) ≡ specs.enable mem.old self.old }
+        ensures same { self.new ≡ self.old }
+    {
+        let (off, v) = if self.event_idx_enabled { (4 + 8 * self.size as u64, self.next_avail) } else { (0, 0) };
+        if !fits(mem, self.used_ring, off, 2) {
+            return Err(Error::GuestMemory);
+        }
+        store16(mem, self.used_ring + off, v);
+        match load16(mem, self.avail_ring, 2) {
+            None => Err(Error::GuestMemory),
+            Some(i) => Ok(i != self.next_avail),
+        }
+    }
+
+    /// Asks the driver not to notify. With event indices there is nothing to write.
+    pub fn disable_notification(&mut self, mem: &mut [u8]) -> Result<(), Error>
+        ensures { (mem.new, result) ≡ specs.disable mem.old self.old }
+        ensures same { self.new ≡ self.old }
+    {
+        if self.event_idx_enabled {
+            return Ok(());
+        }
+        if !fits(mem, self.used_ring, 0, 2) {
+            return Err(Error::GuestMemory);
+        }
+        store16(mem, self.used_ring, 1);
+        Ok(())
+    }
+
+    /// Whether the driver wants to be told of the heads added since the last call.
+    pub fn needs_notification(&mut self, mem: &[u8]) -> Result<bool, Error>
+        ensures { (self.new, result) ≡ specs.needs mem.now self.old }
+    {
+        if !self.event_idx_enabled {
+            return Ok(true);
+        }
+        let e = match load16(mem, self.avail_ring, 4 + 2 * self.size as u64) {
+            Some(e) => e,
+            None => return Err(Error::GuestMemory),
+        };
+        let used = self.next_used;
+        let old = wrap_sub(used, self.num_added);
+        self.num_added = 0;
+        Ok(wrap_sub(wrap_sub(used, e), 1) < wrap_sub(used, old))
+    }
+}

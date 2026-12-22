@@ -1,0 +1,29 @@
+change	before	after	source	open return goal
+fits: off by one	base <= len && off <= len - base && n <= len - base - off	base <= len && off <= len - base && n <= len - base - off + 1	virtio_queue/src/lib.rt	returns, line 43 result ≡ specs.fits mem.now (base + off) n
+read16: bytes swapped	mem[a as usize] as u16 + 256 * mem[(a + 1) as usize] as u16	256 * mem[a as usize] as u16 + mem[(a + 1) as usize] as u16	virtio_queue/src/lib.rt	returns, line 50 result ≡ specs.read16 mem.now a
+read64: high word at +2	4294967296 * read32(mem, a + 4) as u64	4294967296 * read32(mem, a + 2) as u64	virtio_queue/src/lib.rt	returns, line 64 result ≡ specs.read64 mem.now a
+store16: high byte not shifted	mem[(a + 1) as usize] = (v / 256) as u8;	mem[(a + 1) as usize] = (v % 256) as u8;	virtio_queue/src/lib.rt	returns, line 82 mem.new ≡ specs.store16 mem.old a v
+wrap_sub: no wrap	((a as u32 + 65536 - b as u32) % 65536) as u16	((a as u32 + 65535 - b as u32) % 65536) as u16	virtio_queue/src/lib.rt	returns, line 105 result ≡ specs.minus a b
+power_of_two: 65536 limit	n != 0 && n <= MAX_QUEUE_SIZE && (n & (n - 1)) == 0	n != 0 && (n & (n - 1)) == 0	virtio_queue/src/lib.rt	returns, line 111 result ≡ specs.power_of_two n
+is_write_only: indirect bit	{ self.flags / 2 % 2 == 1 }	{ self.flags / 4 % 2 == 1 }	virtio_queue/src/lib.rt	returns, line 162 result ≡ specs.write_only self.now
+descriptor_at: next at +12	next: read16(mem, a + 14) }	next: read16(mem, a + 12) }	virtio_queue/src/lib.rt	returns, line 175 result ≡ specs.descriptor mem.now a
+take: overflow at 2^32 + 1	if self.yielded_bytes as u64 + d.len as u64 >= 4294967296 {	if self.yielded_bytes as u64 + d.len as u64 > 4294967296 {	virtio_queue/src/lib.rt	returns, line 251 (self.new, result) ≡ specs.take self.old d
+take: ttl kept on last	} else { self.ttl = 0; }	} else { self.ttl = self.ttl - 1; }	virtio_queue/src/lib.rt	returns, line 251 (self.new, result) ≡ specs.take self.old d
+inner: second indirect followed	if d.refers_to_indirect_table() { return None; } self.take(d)	self.take(d)	virtio_queue/src/lib.rt	returns, line 264 (self.new, result) ≡ specs.inner mem.now self.old
+next: indirect table one too long	d.len / 16 > 65535	d.len / 16 > 65536	virtio_queue/src/lib.rt	none: refused only at a cast, so not counted
+next: switch keeps ttl	self.ttl = self.queue_size; self.is_indirect = true;	self.is_indirect = true;	virtio_queue/src/lib.rt	returns-then-refers_to_indirect_table, line 290 (self.new, result) ≡ specs.next mem.now self.old
+new: size zero allowed	if !power_of_two(max_size) { return Err(Error::InvalidMaxSize);	if max_size > MAX_QUEUE_SIZE { return Err(Error::InvalidMaxSize);	virtio_queue/src/lib.rt	returns, line 343 result ≡ specs.new max_size
+try_set_size: above max	if !power_of_two(size) || size > self.max_size {	if !power_of_two(size) {	virtio_queue/src/lib.rt	returns, line 390 (self.new, result) ≡ specs.set_size self.old size
+used ring: 2-byte alignment	if addr % 4 != 0 {	if addr % 2 != 0 {	virtio_queue/src/lib.rt	returns, line 420 (self.new, result) ≡ specs.set_used_ring self.old addr
+is_valid: used ring short	fits(mem, self.used_ring, 0, 6 + 8 * n)	fits(mem, self.used_ring, 0, 4 + 8 * n)	virtio_queue/src/lib.rt	returns, line 468 result ≡ specs.is_valid mem.now self.now
+pop: one more than size	if wrap_sub(idx, self.next_avail) > self.size ||	if wrap_sub(idx, self.next_avail) > self.size + 1 ||	virtio_queue/src/lib.rt	returns, line 500 (self.new, result) ≡ specs.pop mem.now self.old
+pop: ring entry 4 bytes	4 + 2 * (self.next_avail % self.size) as u64	4 + 4 * (self.next_avail % self.size) as u64	virtio_queue/src/lib.rt	returns-in-None-2, line 497 (self.new, result) ≡ specs.pop mem.now self.old
+add_used: index not wrapped	if head_index >= self.size {	if head_index > self.size {	virtio_queue/src/lib.rt	returns-then-not-fits, line 512 (mem.new, self.new, result) ≡ specs.add_used mem.old self.old head_index len
+add_used: len in id	store32(mem, at + 4, len);	store32(mem, at + 4, head_index as u32);	virtio_queue/src/lib.rt	returns, line 523 (mem.new, self.new, result) ≡ specs.add_used mem.old self.old head_index len
+enable: compares used	Some(i) => Ok(i != self.next_avail),	Some(i) => Ok(i != self.next_used),	virtio_queue/src/lib.rt	returns, line 539 (mem.new, result) ≡ specs.enable mem.old self.old
+disable: writes 0	store16(mem, self.used_ring, 1);	store16(mem, self.used_ring, 0);	virtio_queue/src/lib.rt	returns, line 554 (mem.new, result) ≡ specs.disable mem.old self.old
+needs: count not reset	self.num_added = 0; Ok(	Ok(	virtio_queue/src/lib.rt	returns, line 570 (self.new, result) ≡ specs.needs mem.now self.old
+needs: <= for <	Ok(wrap_sub(wrap_sub(used, e), 1) < wrap_sub(used, old))	Ok(wrap_sub(wrap_sub(used, e), 1) <= wrap_sub(used, old))	virtio_queue/src/lib.rt	returns, line 571 (self.new, result) ≡ specs.needs mem.now self.old
+previous: forward	{ self.next_avail = wrap_sub(self.next_avail, 1); }	{ self.next_avail = wrap_add(self.next_avail, 1); }	virtio_queue/src/lib.rt	returns, line 443 self.new ≡ specs.with_avail self.old (specs.minus self.old.next_avail 1)
+reset: size kept	self.size = self.max_size; self.desc_table = 0;	self.desc_table = 0;	virtio_queue/src/lib.rt	returns, line 456 self.new ≡ specs.fresh self.old.max_size
+harmless twin: names the sum	self.yielded_bytes = self.yielded_bytes + d.len;	let sum = self.yielded_bytes + d.len; self.yielded_bytes = sum;	virtio_queue/src/lib.rt	none: accepted, as it should be
